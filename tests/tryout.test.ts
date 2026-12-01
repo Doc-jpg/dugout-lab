@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { DugoutLabDB, createTryout, addCandidate, updateCandidate, setScore, scoreId, deleteTryout, updateTryout, getSettings, saveSettings } from '../src/db/db';
-import { wearingOn, parseCandidateList, buildBoard, sortBoard, currentSession, myProgress, coachCounts, renderBoardHtml, sortCandidates, fmt, DEFAULT_STATIONS, visibleStations } from '../src/engine/tryout';
+import { kidMarks, reportScope, wearingOn, parseCandidateList, buildBoard, sortBoard, currentSession, myProgress, coachCounts, renderBoardHtml, sortCandidates, fmt, DEFAULT_STATIONS, visibleStations } from '../src/engine/tryout';
 import { LEAN_STATION, NOTE_STATION, nowIso, type Candidate, type Tryout, type TryoutScore } from '../src/engine/types';
 import { buildTryoutPdf, pdfSafe, tryoutPdfName } from '../src/io/tryoutPdf';
 
@@ -124,8 +124,12 @@ describe('the board', () => {
     expect(branded).toContain('For coaches only');
     expect(html).toContain('#12 Alex');
     expect(html).toContain('class="split">3.5');
-    expect(html).toContain('<th>Aaron</th><th>Deren</th><th>Average</th>');
-    expect(html).toContain('<tr class="split"><td>Ground balls</td><td>2.0</td><td>5.0</td><td><strong>3.5</strong></td></tr>');
+    // The marks run across: a row per coach, a column per station, his own average at the end.
+    expect(html).toContain('<th>Coach</th><th>Ground balls</th>');
+    expect(html).toContain('<tr><td><strong>Aaron</strong></td><td class="split">2.0</td>');
+    expect(html).toContain('<tr><td><strong>Deren</strong></td><td class="split">5.0</td>');
+    expect(html).toContain('<tr class="tot"><td><strong>Average</strong></td><td class="split"><strong>3.5</strong></td>');
+    expect(html).not.toMatch(/\d of \d+ stations/); // Deren: "I don't know what seven of seven means"
     expect(html).toContain('<strong>Take him?</strong> Yes: Deren');
     expect(html).toContain('Decision:</strong> Waitlist. see night 2');
     expect(html).toContain('1 / 0 / 0');
@@ -148,7 +152,9 @@ describe('the board', () => {
     expect(html).not.toContain('<th>Pitching</th>');
     expect(html).toContain('Stations nobody scored, left out: Hitting, Pitching.');
     expect(html).toContain('1 kid on the list had no marks and is left out.');
-    expect(html).toContain('1 of 1 stations');
+    expect(html).not.toMatch(/\d of \d/);
+    // what was left out is said under the summary it explains, before the kids
+    expect(html.indexOf('left out')).toBeLessThan(html.indexOf('Kid by kid'));
   });
   it('the PDF is a real PDF with the same kids, stations and notes as the page', () => {
     const kids = [kid('a', 'Alex', { number: '1', wearing: { s1: 'bright green shirt' } }), kid('b', 'Ben'), kid('d', 'Dov')];
@@ -176,6 +182,39 @@ describe('the board', () => {
     expect(pdf.startsWith('%PDF-')).toBe(true);
     expect(Number(/Page 1 of (\d+)/.exec(pdf)?.[1])).toBeGreaterThan(5);
     expect(pdf).toContain('(Kid 29');
+  });
+  it('each coach has his own average across the stations he scored, which shows who marks hard', () => {
+    const rows = buildBoard(tryout(), [kid('a', 'Alex')], [mark('a', 'gb', 'Aaron', 1), mark('a', 'hit', 'Aaron', 2), mark('a', 'gb', 'Matt', 4), mark('a', 'hit', 'Matt', 5), mark('a', 'pit', 'Matt', 3)]);
+    const { ran } = reportScope(tryout(), rows);
+    const m = kidMarks(rows[0], ran);
+    expect(m.scorers).toEqual(['Aaron', 'Matt']);
+    expect(m.stations.map((x) => x.st.label)).toEqual(['Ground balls', 'Hitting', 'Pitching']);
+    expect(m.coachAvg).toEqual({ Aaron: 1.5, Matt: 4 });
+  });
+  it('a full report is compact: two kids, seven stations, three coaches and a page of notes fit two pages', () => {
+    const labels = ['Playing catch', 'Ground balls', 'Fly balls', 'Pitcher', 'Hitting', 'Speed and athleticism', 'Coachability and effort'];
+    const t: Tryout = { ...tryout(), stations: labels.map((label, i) => ({ id: `x${i}`, label })) };
+    const long = 'Showed good hustle and effort. Lacked smoothness fielding and had a tendency to stab at the ball with the glove instead of working through it. Arm accuracy was good.';
+    const kids = [kid('a', 'Alex Rivers', { positions: 'CF / 2B', team: 'Hawks' }), kid('b', 'Ben Cole', { positions: '2B / P', team: 'Storm' })];
+    const scores = kids.flatMap((k) => t.stations.flatMap((st, j) => [
+      mark(k.id, st.id, 'Aaron', 1 + (j % 3), { note: j === 4 ? undefined : j % 2 ? long : 'Good form but lacked arm strength. Very coachable.' }),
+      mark(k.id, st.id, 'Deren', 2, { note: j < 5 ? 'Caught up to the ball about half the time, but not consistently.' : undefined }),
+      mark(k.id, st.id, 'Matt', 3, { note: j % 3 === 1 ? 'Soft hands when he sets his feet.' : undefined })
+    ]));
+    const rows = buildBoard(t, kids, scores, { sessionId: 's1' });
+    const pdf = latin1(buildTryoutPdf(t, rows, { sessionLabel: 'Night 1', coaches: ['Aaron', 'Deren', 'Matt'], asOf: 'Dec 1, 8:10 AM', sessionId: 's1' }, false));
+    expect(Number(/Page 1 of (\d+)/.exec(pdf)?.[1])).toBeLessThanOrEqual(2);
+    expect(pdf).not.toMatch(/\d of 7\b/);
+    // every coach's notes are in it, with the station in front
+    for (const want of ['Aaron', 'Deren', 'Matt', 'Ground balls: ', 'Soft hands when he sets his feet.']) expect(pdf).toContain(want);
+  });
+  it('a coach whose notes run past the foot of a page is named again at the top of the next', () => {
+    const kids = [kid('a', 'Alex')];
+    const scores = [mark('a', 'gb', 'Deren', 3), ...Array.from({ length: 40 }, (_, i) => mark('a', NOTE_STATION, 'Aaron', undefined, { id: `long${i}`, sessionId: i % 2 ? 's1' : 's2', note: `A long note about footwork and hands, number ${i}, that takes up more than one line of the page.` } as any))];
+    const pdf = latin1(buildTryoutPdf(tryout(), buildBoard(tryout(), kids, scores), { sessionLabel: 'All nights together', coaches: ['Aaron', 'Deren'], asOf: 'Nov 30' }, false));
+    expect(Number(/Page 1 of (\d+)/.exec(pdf)?.[1])).toBeGreaterThan(1);
+    expect(pdf).toContain('Aaron, continued');
+    expect(pdf).toContain('number 39');
   });
   it('every note sits under its kid, grouped by the coach who wrote it, with the station it was about', () => {
     const kids = [kid('a', 'Alex'), kid('b', 'Ben')];

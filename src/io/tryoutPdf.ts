@@ -16,7 +16,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type { Tryout } from '../engine/types';
 import { NOTE_STATION } from '../engine/types';
-import { reportScope, reportColors, reportStationName, reportSessionName, wearingOn, fmt, DECISION_LABEL, SCALE_RULE, SPLIT_AT, type BoardRow, type BoardReportOpts } from '../engine/tryout';
+import { reportScope, reportColors, reportStationName, reportSessionName, kidMarks, wearingOn, fmt, DECISION_LABEL, SCALE_RULE, SPLIT_AT, type BoardRow, type BoardReportOpts } from '../engine/tryout';
 import { hexToRgb } from '../engine/brand';
 
 type RGB = [number, number, number];
@@ -172,65 +172,123 @@ export function buildTryoutPdf(t: Tryout, rows: BoardRow[], opts: BoardReportOpt
       rowPageBreak: 'avoid',
       willDrawPage: () => { if (doc.getCurrentPageInfo().pageNumber > 1) colorBar(); },
       head: [['Kid', 'Overall', ...ran.map(({ st }) => pdfSafe(st.label)), ...(anyLean ? ['Yes / Maybe / No'] : []), ...(anyDecision ? ['Decision'] : [])]],
+      // The kid's name and his overall never wrap; the station columns share what is left.
+      columnStyles: { 0: { cellWidth: 'wrap' }, 1: { cellWidth: 'wrap' } },
       body: shown.map((r) => {
-        const scoredHere = ran.filter(({ i }) => r.cells[i].avg !== undefined).length;
         return [
           { content: pdfSafe(kidName(r)), styles: { fontStyle: 'bold' as const } },
-          { content: `${pdfSafe(fmt(r.overall))}   ${scoredHere} of ${ran.length}`, styles: { fontStyle: 'bold' as const, textColor: P } },
+          { content: pdfSafe(fmt(r.overall)), styles: { fontStyle: 'bold' as const, textColor: P, fontSize: 11 } },
           ...ran.map(({ i }) => ({ content: pdfSafe(fmt(r.cells[i].avg)), styles: r.cells[i].split ? { fillColor: SPLIT } : {} })),
           ...(anyLean ? [`${r.leans.yes.length} / ${r.leans.maybe.length} / ${r.leans.no.length}`] : []),
           ...(anyDecision ? [r.candidate.decision ? DECISION_LABEL[r.candidate.decision] : ''] : [])
         ];
       })
     });
-    y = (doc as any).lastAutoTable.finalY + 20;
+    y = (doc as any).lastAutoTable.finalY;
+    // What was left out is said here, under the summary it explains, not alone at the end of the report.
+    if (left) { y += 6; para(left, M, CW, { size: 8.5, color: MUTED }); }
+    y += 20;
 
     // ---- Kid by kid ------------------------------------------------------------------------
+    // A card per kid, built to use the width of the page: the marks run across (a row per coach,
+    // a column per station) and the notes sit under them in a panel per coach, side by side.
     let headed = false;
     const pad = 12;
-    const gap = 22;
-    const leftW = (CW - 2 * pad - gap) * 0.5;
-    const rightX = M + pad + leftW + gap;
-    const rightW = CW - 2 * pad - gap - leftW;
+    const innerW = CW - 2 * pad;
+    const colGap = 10;
+    const panelPad = 9;
+    const NOTE = 9.5;
+    const LH = 12.4;
+    const HEAD_H = 23;
+    const SIDE_BY_SIDE_MAX = 3;
+    type Item =
+      | { kind: 'head'; coach: string }
+      | { kind: 'line'; coach: string; lead?: string; s: string }
+      | { kind: 'gap'; coach: string; h: number }; // coach '' is the space between two panels
+    const itemH = (it: Item) => (it.kind === 'head' ? HEAD_H : it.kind === 'gap' ? it.h : LH);
+
     for (const r of shown) {
       const c = r.candidate;
-      const scorers = [...new Set(ran.flatMap(({ i }) => r.cells[i].byCoach.map((x) => x.by)))].sort((a, b) => a.localeCompare(b));
-      const scoredStations = ran.filter(({ i }) => r.cells[i].avg !== undefined);
+      const { scorers, stations: scoredStations, coachAvg } = kidMarks(r, ran);
       const wearing = wearingOn(c, t, opts.sessionId);
       const meta = [c.positions, c.team, c.note].filter(Boolean).join(' - ');
       const lean = [r.leans.yes.length ? `Yes: ${r.leans.yes.join(', ')}` : '', r.leans.maybe.length ? `Maybe: ${r.leans.maybe.join(', ')}` : '', r.leans.no.length ? `No: ${r.leans.no.join(', ')}` : ''].filter(Boolean).join('   ');
       const decision = c.decision ? `Decision: ${DECISION_LABEL[c.decision]}${c.decisionNote ? `. ${c.decisionNote}` : ''}` : '';
       const writers = [...new Set(r.notes.map((n) => n.by))].sort((a, b) => a.localeCompare(b));
-      // The notes, laid out ahead of time so the card's height is known before anything is drawn.
-      const noteLines: Array<{ kind: 'coach' | 'note' | 'more' | 'none'; s: string }> = [];
-      for (const by of writers) {
-        noteLines.push({ kind: 'coach', s: by });
+
+      /** One coach's notes as lines that fit a panel `w` wide: his name, then each note with its station in bold. */
+      const coachItems = (by: string, w: number): Item[] => {
+        const tw = w - 2 * panelPad;
+        const items: Item[] = [{ kind: 'head', coach: by }];
         for (const n of r.notes.filter((x) => x.by === by)) {
-          const where = n.stationId === NOTE_STATION ? '' : `${reportStationName(t, n.stationId)}: `;
+          const lead = n.stationId === NOTE_STATION ? '' : `${reportStationName(t, n.stationId)}: `;
           const night = !opts.sessionId && noteNights > 1 && reportSessionName(t, n.sessionId) ? ` (${reportSessionName(t, n.sessionId)})` : '';
-          wrap(`${where}${n.text}${night}`, rightW - 22, { size: 9.5 }).forEach((line, i) => noteLines.push({ kind: i === 0 ? 'note' : 'more', s: line }));
+          const body = pdfSafe(`${n.text}${night}`);
+          const leadW = lead ? widthOf(pdfSafe(lead), { size: NOTE, bold: true }) : 0;
+          if (lead && tw - leadW < 60) {
+            // A station name too long to share its line: it gets its own, and the note starts under it.
+            items.push({ kind: 'line', coach: by, lead, s: '' });
+            wrap(body, tw, { size: NOTE }).forEach((s) => items.push({ kind: 'line', coach: by, s }));
+          } else {
+            const firstFit = wrap(body, tw - leadW, { size: NOTE });
+            const first = firstFit[0] ?? '';
+            items.push({ kind: 'line', coach: by, lead: lead || undefined, s: first });
+            if (firstFit.length > 1) wrap(body.slice(first.length).trim(), tw, { size: NOTE }).forEach((s) => items.push({ kind: 'line', coach: by, s }));
+          }
+          items.push({ kind: 'gap', coach: by, h: 4 });
         }
-      }
-      if (!writers.length) noteLines.push({ kind: 'none', s: 'No written notes.' });
-      const lineH = (k: string) => (k === 'coach' ? 17 : 12.5);
-      const notesH = 20 + noteLines.reduce((sum, l) => sum + lineH(l.kind), 0);
-      const tableH = scorers.length ? (scoredStations.length + 2) * 20 + 2 : 16;
-      const extras = (lean ? wrap(`Take him?  ${lean}`, leftW, { size: 9.5, bold: true }).length * 13 + 6 : 0) + (decision ? wrap(decision, leftW, { size: 9.5, bold: true }).length * 13 + 4 : 0);
+        items.push({ kind: 'gap', coach: by, h: 5 });
+        return items;
+      };
+      /**
+       * Panels into columns. Tries one column, two, three (as many as stay readable) and keeps the
+       * shortest arrangement, so three coaches who each wrote a little sit side by side and one coach
+       * who wrote a lot does not leave two empty columns beside him.
+       */
+      // With three stations or fewer the marks table is narrow, so the notes sit beside it and the
+      // card stays short; with more, the table takes the full width and the notes go under it.
+      const side = scorers.length > 0 && scoredStations.length <= SIDE_BY_SIDE_MAX;
+      const tableW = side ? 66 + (scoredStations.length + 1) * 58 : innerW;
+      const notesX = side ? M + pad + tableW + 18 : M + pad;
+      const notesW = side ? innerW - tableW - 18 : innerW;
+      const layoutNotes = () => {
+        const maxK = Math.max(1, Math.min(writers.length, Math.floor((notesW + colGap) / (150 + colGap))));
+        let best: { w: number; cols: Item[][]; h: number } | undefined;
+        for (let k = 1; k <= maxK; k++) {
+          const w = (notesW - (k - 1) * colGap) / k;
+          const blocks = writers.map((by) => { const items = coachItems(by, w); return { by, items, h: items.reduce((s, it) => s + itemH(it), 0) + 6 }; });
+          const cols = Array.from({ length: k }, () => ({ h: 0, blocks: [] as typeof blocks }));
+          for (const b of [...blocks].sort((x, z) => z.h - x.h)) { const shortest = cols.reduce((m, x) => (x.h < m.h ? x : m), cols[0]); shortest.blocks.push(b); shortest.h += b.h; }
+          cols.forEach((col) => col.blocks.sort((x, z) => x.by.localeCompare(z.by)));
+          cols.sort((x, z) => (x.blocks[0]?.by ?? '~').localeCompare(z.blocks[0]?.by ?? '~'));
+          const h = Math.max(...cols.map((col) => col.h));
+          // More columns only when they save real room; otherwise the wider, easier read wins.
+          if (!best || h < best.h - 10) best = { w, h, cols: cols.map((col) => col.blocks.flatMap((b) => [...b.items, { kind: 'gap', coach: '', h: 6 } as Item])) };
+        }
+        return best!;
+      };
+      const layout = writers.length ? layoutNotes() : undefined;
+
       const headBar = meta ? 42 : 32;
       const wearLines = wearing ? wrap(`Wearing: ${wearing}`, CW - 2 * pad, { size: 9 }) : [];
       const wearH = wearLines.length ? wearLines.length * 12 + 8 : 0;
-      const bodyH = Math.max(tableH + extras, notesH) + 20;
-      const cardH = headBar + 4 + wearH + bodyH;
-      // A card stays whole on a page. One taller than a page (a lot of notes) starts on a fresh page and runs on.
+      const tableH = scorers.length ? 32 + (scorers.length + 1) * 19 : 16;
+      const leanLines = lean ? wrap(`Take him?  ${lean}`, tableW, { size: 9.5, bold: true }) : [];
+      const decisionLines = decision ? wrap(decision, tableW, { size: 9.5, bold: true }) : [];
+      const extras = (leanLines.length ? leanLines.length * 13 + 4 : 0) + (decisionLines.length ? decisionLines.length * 13 + 4 : 0);
+      const notesH = 18 + (layout ? layout.h : 14);
+      const topH = headBar + 4 + wearH + 8;
+      // What has to be on the page with the name bar, and the whole card's height.
+      const fixedH = side ? topH : topH + tableH + extras + 8;
+      const restH = side ? Math.max(tableH + extras + 8, notesH) : notesH;
+      // A card that fits stays whole. One that does not fit starts here when its marks and a fair
+      // start on the notes do, and runs on to the next page; otherwise it starts a fresh page.
       // The section heading travels with the first card, never alone at the foot of a page.
-      // A card that fits stays whole. One that does not fit starts here anyway when its marks do and
-      // there is real room left, and its notes run on to the next page; otherwise it starts a fresh page.
-      const lead = headed ? 0 : 28;
-      const marksH = headBar + 4 + wearH + tableH + extras + 30;
-      const room = bottom - y - lead;
-      if (cardH > room && !(marksH <= room && room >= 220)) newPage();
+      const room = bottom - y - (headed ? 0 : 28);
+      if (fixedH + restH + 10 > room && fixedH + (side ? tableH + extras + 8 : Math.min(notesH, 96)) > room) newPage();
       if (!headed) { heading('Kid by kid'); headed = true; }
-      const cardTop = y;
+      let segTop = y; // top of the card's outline on the page being drawn
+      const outline = (from: number, to: number) => { doc.setDrawColor(...LINE); doc.setLineWidth(0.8); doc.rect(M, from, CW, to - from, 'S'); };
 
       // Name bar
       fill(P, M, y, CW, headBar);
@@ -244,7 +302,8 @@ export function buildTryoutPdf(t: Tryout, rows: BoardRow[], opts: BoardReportOpt
         const lab = 'OVERALL';
         text(lab, M + CW - pad - bw / 2 - widthOf(lab, { size: 6.5, bold: true, space: 1 }) / 2, y + 15, { size: 6.5, bold: true, color: ON_A, space: 1 });
         const val = pdfSafe(fmt(r.overall));
-        text(val, M + CW - pad - bw / 2 - widthOf(val, { size: 14, bold: true }) / 2, y + (meta ? 31 : 27), { size: meta ? 14 : 11, bold: true, color: ON_A });
+        const vs = meta ? 14 : 11;
+        text(val, M + CW - pad - bw / 2 - widthOf(val, { size: vs, bold: true }) / 2, y + (meta ? 31 : 27), { size: vs, bold: true, color: ON_A });
       }
       y += headBar + 4;
       if (wearLines.length) {
@@ -252,81 +311,119 @@ export function buildTryoutPdf(t: Tryout, rows: BoardRow[], opts: BoardReportOpt
         wearLines.forEach((line, i) => text(line, M + pad, y + 13 + i * 12, { size: 9, color: [43, 56, 82] }));
         y += wearH;
       }
-      const bodyTop = y + 8;
+      y += 8;
 
-      // Left: the marks
-      let leftY = bodyTop;
+      // The marks, across the page: a row per coach, a column per station, the average underneath.
+      const marksTop = y;
       if (scorers.length) {
+        const tone = (i: number) => (r.cells[i].split ? { fillColor: SPLIT } : {});
         autoTable(doc, {
           theme: 'plain',
-          startY: leftY,
-          margin: { left: M + pad, right: W - (M + pad + leftW), top: TOP, bottom: 54 },
-          tableWidth: leftW,
+          startY: y,
+          margin: { left: M + pad, right: M + pad, top: TOP, bottom: 54 },
+          tableWidth: tableW,
           pageBreak: 'avoid',
           rowPageBreak: 'avoid',
-          styles: { font: 'helvetica', fontSize: 9.5, cellPadding: { top: 4.5, bottom: 4.5, left: 5, right: 5 }, textColor: INK, lineColor: LINE, lineWidth: { bottom: 0.6 } as any },
-          headStyles: { fontStyle: 'bold', fontSize: 8, textColor: P, lineColor: A, lineWidth: { bottom: 1.6 } as any },
+          styles: { font: 'helvetica', fontSize: 9.5, cellPadding: { top: 4.5, bottom: 4.5, left: 4, right: 4 }, textColor: INK, lineColor: LINE, lineWidth: { bottom: 0.6 } as any, halign: 'center', valign: 'middle' },
+          headStyles: { fontStyle: 'bold', fontSize: 7.5, textColor: P, lineColor: A, lineWidth: { bottom: 1.6 } as any, valign: 'bottom' },
+          columnStyles: { 0: { halign: 'left', cellWidth: 66 } },
           willDrawPage: () => { if (doc.getCurrentPageInfo().pageNumber > 1) colorBar(); },
-          head: [['STATION', ...scorers.map((s) => pdfSafe(s).toUpperCase()), 'AVERAGE']],
+          head: [[{ content: 'COACH', styles: { halign: 'left' as const } }, ...scoredStations.map(({ st }) => pdfSafe(st.label)), 'OVERALL']],
           body: [
-            ...scoredStations.map(({ st, i }) => {
-              const cell = r.cells[i];
-              const tone = cell.split ? { fillColor: SPLIT } : {};
-              return [
-                { content: pdfSafe(st.label), styles: tone },
-                ...scorers.map((by) => { const v = cell.byCoach.find((x) => x.by === by); return { content: v ? fmt(v.value) : '-', styles: tone }; }),
-                { content: pdfSafe(fmt(cell.avg)), styles: { ...tone, fontStyle: 'bold' as const } }
-              ];
-            }),
-            [{ content: 'Overall', styles: { fontStyle: 'bold' as const, textColor: P, lineWidth: 0 as any } }, ...scorers.map(() => ({ content: '', styles: { lineWidth: 0 as any } })), { content: pdfSafe(fmt(r.overall)), styles: { fontStyle: 'bold' as const, textColor: P, lineWidth: 0 as any } }]
+            ...scorers.map((by) => [
+              { content: pdfSafe(by), styles: { fontStyle: 'bold' as const } },
+              ...scoredStations.map(({ i }) => { const v = r.cells[i].byCoach.find((x) => x.by === by); return { content: v ? fmt(v.value) : '-', styles: tone(i) }; }),
+              { content: pdfSafe(fmt(coachAvg[by])), styles: { textColor: MUTED } }
+            ]),
+            [
+              { content: 'Average', styles: { fontStyle: 'bold' as const, textColor: P, lineWidth: 0 as any } },
+              ...scoredStations.map(({ i }) => ({ content: pdfSafe(fmt(r.cells[i].avg)), styles: { ...tone(i), fontStyle: 'bold' as const, textColor: P, lineWidth: 0 as any } })),
+              { content: pdfSafe(fmt(r.overall)), styles: { fontStyle: 'bold' as const, textColor: P, lineWidth: 0 as any } }
+            ]
           ]
         });
-        leftY = (doc as any).lastAutoTable.finalY + 6;
+        y = (doc as any).lastAutoTable.finalY + 8;
       } else {
-        text('No station marks.', M + pad, leftY + 10, { size: 9, color: MUTED });
-        leftY += 18;
+        text('No station marks.', M + pad, y + 10, { size: 9, color: MUTED });
+        y += 20;
       }
-      for (const line of lean ? wrap(`Take him?  ${lean}`, leftW, { size: 9.5, bold: true }) : []) { text(line, M + pad, leftY + 10, { size: 9.5, bold: true }); leftY += 13; }
-      if (lean) leftY += 4;
-      for (const line of decision ? wrap(decision, leftW, { size: 9.5, bold: true }) : []) { text(line, M + pad, leftY + 10, { size: 9.5, bold: true, color: P }); leftY += 13; }
+      for (const line of leanLines) { text(line, M + pad, y + 10, { size: 9.5, bold: true }); y += 13; }
+      if (leanLines.length) y += 4;
+      for (const line of decisionLines) { text(line, M + pad, y + 10, { size: 9.5, bold: true, color: P }); y += 13; }
+      if (decisionLines.length) y += 4;
+      // Beside the marks: the notes start level with the top of the table, and the card ends at
+      // whichever of the two runs lower (unless the notes ran on to another page).
+      const marksBottom = y;
+      const marksPage = doc.getNumberOfPages();
+      if (side) y = marksTop;
 
-      // Right: what the coaches wrote, each under his own name
-      let ry = bodyTop;
-      let segTop = cardTop; // top of the card's outline on the page being drawn
-      const outline = (from: number, to: number) => { doc.setDrawColor(...LINE); doc.setLineWidth(0.8); doc.rect(M, from, CW, to - from, 'S'); };
-      text('WHAT THE COACHES WROTE', rightX, ry + 10, { size: 8, bold: true, color: P, space: 0.6 });
-      ry += 15;
-      fill(A, rightX, ry, rightW, 1.6);
-      ry += 5;
-      let barFrom = ry;
-      const bar = (to: number) => { if (writers.length && to > barFrom) fill(A, rightX, barFrom, 2.2, to - barFrom); };
-      for (const l of noteLines) {
-        const h = lineH(l.kind);
-        if (ry + h > bottom) {
-          bar(ry);
+      // What the coaches wrote: a panel per coach, in columns, running on to the next page if it must.
+      if (y + 16 + HEAD_H + LH * 2 > bottom) { outline(segTop, bottom + 4); newPage(); segTop = y - 6; y += 4; }
+      text('WHAT THE COACHES WROTE', notesX, y + 9, { size: 8, bold: true, color: P, space: 0.6 });
+      y += 16;
+      if (!layout) {
+        text('No written notes.', notesX, y + 9, { size: 9, color: MUTED });
+        y += 14;
+      } else {
+        const w = layout.w;
+        const at = layout.cols.map(() => 0);
+        const cut: Array<string | undefined> = layout.cols.map(() => undefined); // a coach whose panel was cut by the page
+        const drawHead = (label: string, x: number, yy: number) => { text(label, x + panelPad, yy + 14, { size: 10, bold: true, color: P }); fill(A, x + panelPad, yy + 18.5, w - 2 * panelPad, 1.2); };
+        for (let guard = 0; guard < 200; guard++) {
+          const top = y;
+          let low = top;
+          const panels: Array<{ x: number; from: number; to: number }> = [];
+          const ops: Array<() => void> = [];
+          layout.cols.forEach((q, ci) => {
+            const x = notesX + ci * (w + colGap);
+            let cy = top;
+            let from: number | undefined;
+            let who = '';
+            const close = () => { if (from !== undefined && cy > from) panels.push({ x, from, to: cy }); from = undefined; };
+            if (cut[ci]) { const label = `${cut[ci]}, continued`; who = cut[ci]!; from = cy; const yy = cy; ops.push(() => drawHead(label, x, yy)); cy += HEAD_H; cut[ci] = undefined; }
+            while (at[ci] < q.length) {
+              const it = q[at[ci]];
+              // A name is never left alone at the foot of a page: it needs its first line with it.
+              if (cy + itemH(it) + (it.kind === 'head' ? LH : 0) > bottom) break;
+              const yy = cy;
+              if (it.kind === 'head') { close(); from = cy; who = it.coach; ops.push(() => drawHead(it.coach, x, yy)); }
+              else if (it.kind === 'line') {
+                ops.push(() => {
+                  const lw = it.lead ? text(it.lead, x + panelPad, yy + NOTE, { size: NOTE, bold: true, color: A_TEXT }) : 0;
+                  if (it.s) text(it.s, x + panelPad + lw, yy + NOTE, { size: NOTE });
+                });
+              } else if (!it.coach) close();
+              cy += itemH(it);
+              at[ci]++;
+            }
+            // Stopped in the middle of a coach's notes: his name leads the next page. (The stop can
+            // land on the small space between two of his notes, so look past it for the next line.)
+            if (from !== undefined) {
+              let k = at[ci];
+              while (k < q.length && q[k].kind === 'gap' && q[k].coach === who) k++;
+              if (k < q.length && q[k].kind === 'line') { cut[ci] = who; at[ci] = k; }
+            }
+            close();
+            low = Math.max(low, cy);
+          });
+          for (const p of panels) fill(SOFTER, p.x, p.from, w, p.to - p.from, 5);
+          for (const op of ops) op();
+          y = low;
+          if (!layout.cols.some((q, ci) => at[ci] < q.length)) break;
           outline(segTop, bottom + 4);
           newPage();
           segTop = y - 6;
-          ry = y + 4;
-          barFrom = ry;
+          y += 4;
         }
-        if (l.kind === 'coach') { text(l.s, rightX + 10, ry + 13, { size: 10, bold: true, color: P }); }
-        else if (l.kind === 'none') { text(l.s, rightX, ry + 10, { size: 9, color: MUTED }); }
-        else {
-          if (l.kind === 'note') text('-', rightX + 10, ry + 9.5, { size: 9.5, color: A_TEXT, bold: true });
-          text(l.s, rightX + 20, ry + 9.5, { size: 9.5 });
-        }
-        ry += h;
       }
-      bar(ry);
-      const sameSpread = segTop === cardTop;
-      const cardBottom = Math.max(sameSpread ? leftY : 0, ry) + 10;
+      if (side && doc.getNumberOfPages() === marksPage) y = Math.max(y, marksBottom);
+      const cardBottom = y + 6;
       outline(segTop, cardBottom);
       y = cardBottom + 14;
     }
   }
 
-  if (left) { need(30); para(left, M, CW, { size: 9, color: MUTED, gap: 4 }); }
+  if (left && !shown.length) { need(30); para(left, M, CW, { size: 9, color: MUTED, gap: 4 }); }
 
   // Every page: who it is for, whose it is, and where it sits in the stack.
   const pages = doc.getNumberOfPages();

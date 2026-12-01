@@ -224,3 +224,15 @@ Deren sent screenshots of a paid coaching product whose main draw is animated dr
 ## 2026-11-23, the report says the minute it was made (v0.9.6)
 
 - Deren exported the PDF, then saw different numbers on the Board. Nothing was wrong: a coach's marks changed after the export (three averages each moved by exactly what one coach lowering a 2 to a 1 would do). But "as of Nov 23" could not show that. The report now says the time of day it was made and says in its top box that it is a copy and later changes are only in the app.
+
+## 2026-12-01, the tryout report, compacted (v0.9.7) (Deren, after the second night: "This creation of the PDF went really well now ... I don't know what 'seven of seven' means ... the notes are kind of columnar on the right side, dragging on for more than a page ... reorganize those notes to be kind of per coach, like a box, and maybe format it to fill in the space horizontally better")
+
+His real report was two kids, seven stations, three coaches and a lot of written notes: four pages, most of it one half-width column of notes.
+
+- **"7 of 7" is gone.** It meant "scored at seven of the seven stations run." Nobody needs that said: a station he was not scored at already shows a dash. The Overall cell is just the number, larger, and neither it nor the kid's name wraps.
+- **The marks run across the card.** A row per coach, a column per station, the average underneath, and each coach's own average at the end of his row (who marks hard, who marks easy). Seven stations and three coaches take about half the height the old station-per-row table did.
+- **A panel per coach, in columns, under the marks.** Each coach's notes sit in his own tinted panel with the station in bold in front of each note. The app tries one, two and three columns and keeps the shortest arrangement, so three coaches who each wrote a little sit side by side and one coach who wrote a lot gets the full width instead of two empty columns beside him. More columns are only chosen when they save real room.
+- **Notes that run past the page** continue on the next one with the coach named again ("Aaron, continued"). A coach's name is never left alone at the foot of a page.
+- **Few stations: beside, not under.** With three stations or fewer the marks table is narrow, so the notes sit beside it and a short report stays short.
+- **What was left out** (stations nobody scored, kids with no marks) is said under the summary it explains, not on a line of its own at the end, where it could land alone on a last page.
+- The same real report shape now makes two pages instead of four. Checked with made-up kids and notes of the same lengths; no real kid's name is in the code, tests or samples.

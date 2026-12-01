@@ -20,7 +20,8 @@ function expect(label, got, want) { if (JSON.stringify(got) !== JSON.stringify(w
   await page.click('role=button[name=/Branding: name/]'); await page.waitForSelector('.sheet');
   await page.fill('.sheet input[placeholder="Dirtbags DEMO (fictional)"]', 'Wow Factor 2032');
   const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('role=button[name="Replace logo"]')]);
-  await chooser.setFiles(path.join(__dirname, 'shots', 'test-logo.png'));
+  // A made-up logo kept in the repository (green with an orange dot), so the walkthrough runs on a fresh checkout.
+  await chooser.setFiles(path.join(__dirname, 'fixtures', 'test-logo.png'));
   await page.waitForTimeout(600);
   const swatches = await page.locator('.sheet .row.wrap .btn.sm[title*="of the logo"]').allInnerTexts();
   expect('palette found from the uploaded logo', swatches.length >= 2, true);

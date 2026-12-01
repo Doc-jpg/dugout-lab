@@ -253,6 +253,21 @@ function readableOnWhite(hex: string): string {
   return out;
 }
 
+/**
+ * One kid's marks, turned the way the report shows them: the coaches who scored him, the stations he
+ * was scored at, and each coach's own average across them (which shows who marks hard and who marks easy).
+ */
+export function kidMarks(r: BoardRow, ran: Array<{ st: TryoutStation; i: number }>) {
+  const stations = ran.filter(({ i }) => r.cells[i].avg !== undefined);
+  const scorers = [...new Set(stations.flatMap(({ i }) => r.cells[i].byCoach.map((x) => x.by)))].sort((a, b) => a.localeCompare(b));
+  const coachAvg: Record<string, number | undefined> = {};
+  for (const by of scorers) {
+    const mine = stations.map(({ i }) => r.cells[i].byCoach.find((x) => x.by === by)?.value).filter((v): v is number => v !== undefined);
+    coachAvg[by] = mine.length ? mine.reduce((a, b) => a + b, 0) / mine.length : undefined;
+  }
+  return { scorers, stations, coachAvg };
+}
+
 /** The colors the report is drawn in: the team's when there is a team, quiet ink when there is not. */
 export function reportColors(brand?: BrandContext) {
   const b = brand?.team ? brandOf(brand) : undefined;
@@ -284,25 +299,23 @@ export function renderBoardHtml(t: Tryout, rows: BoardRow[], opts: BoardReportOp
   const body = shown.map((r) => {
     const c = r.candidate;
     const cells = ran.map(({ i }) => r.cells[i]).map((x) => `<td class="${x.split ? 'split' : ''}">${fmt(x.avg)}</td>`).join('');
-    const scoredHere = ran.filter(({ i }) => r.cells[i].avg !== undefined).length;
-    return `<tr><td><strong>${kidName(c)}</strong></td><td class="ov"><strong>${fmt(r.overall)}</strong><div class="m">${scoredHere} of ${ran.length} stations</div></td>${cells}${anyLean ? `<td class="c">${r.leans.yes.length} / ${r.leans.maybe.length} / ${r.leans.no.length}</td>` : ''}${anyDecision ? `<td>${c.decision ? esc(DECISION_LABEL[c.decision]) : ''}</td>` : ''}</tr>`;
+    return `<tr><td class="c"><strong>${kidName(c)}</strong></td><td class="ov"><strong>${fmt(r.overall)}</strong></td>${cells}${anyLean ? `<td class="c">${r.leans.yes.length} / ${r.leans.maybe.length} / ${r.leans.no.length}</td>` : ''}${anyDecision ? `<td>${c.decision ? esc(DECISION_LABEL[c.decision]) : ''}</td>` : ''}</tr>`;
   }).join('');
 
   const kids = shown.map((r) => {
     const c = r.candidate;
     const wearing = wearingOn(c, t, opts.sessionId);
-    const scorers = [...new Set(ran.flatMap(({ i }) => r.cells[i].byCoach.map((x) => x.by)))].sort((x, y) => x.localeCompare(y));
-    const marks = scorers.length ? `<table class="k"><thead><tr><th>Station</th>${scorers.map((by) => `<th>${esc(by)}</th>`).join('')}<th>Average</th></tr></thead><tbody>${ran.filter(({ i }) => r.cells[i].avg !== undefined).map(({ st, i }) => {
-      const cell = r.cells[i];
-      return `<tr class="${cell.split ? 'split' : ''}"><td>${esc(st.label)}</td>${scorers.map((by) => { const v = cell.byCoach.find((x) => x.by === by); return `<td>${v ? fmt(v.value) : '–'}</td>`; }).join('')}<td><strong>${fmt(cell.avg)}</strong></td></tr>`;
-    }).join('')}<tr class="tot"><td><strong>Overall</strong></td>${scorers.map(() => '<td></td>').join('')}<td><strong>${fmt(r.overall)}</strong></td></tr></tbody></table>` : '<div class="m">No station marks.</div>';
+    // The marks run across the card: a row per coach, a column per station, the average underneath.
+    const { scorers, stations: scored, coachAvg } = kidMarks(r, ran);
+    const tone = (i: number) => (r.cells[i].split ? ' class="split"' : '');
+    const marks = scorers.length ? `<div class="kx"><table class="k"><thead><tr><th>Coach</th>${scored.map(({ st }) => `<th>${esc(st.label)}</th>`).join('')}<th>Overall</th></tr></thead><tbody>${scorers.map((by) => `<tr><td><strong>${esc(by)}</strong></td>${scored.map(({ i }) => { const v = r.cells[i].byCoach.find((x) => x.by === by); return `<td${tone(i)}>${v ? fmt(v.value) : '–'}</td>`; }).join('')}<td class="ca">${fmt(coachAvg[by])}</td></tr>`).join('')}<tr class="tot"><td><strong>Average</strong></td>${scored.map(({ i }) => `<td${tone(i)}><strong>${fmt(r.cells[i].avg)}</strong></td>`).join('')}<td><strong>${fmt(r.overall)}</strong></td></tr></tbody></table></div>` : '<div class="m">No station marks.</div>';
     const lean = leanWords(r);
     const decision = c.decision ? `<div class="line"><strong>Decision:</strong> ${esc(DECISION_LABEL[c.decision])}${c.decisionNote ? `. ${esc(c.decisionNote)}` : ''}</div>` : '';
     // Every note, grouped under the coach who wrote it.
     const writers = [...new Set(r.notes.map((n) => n.by))].sort((x, y) => x.localeCompare(y));
-    const notes = writers.length ? `<div class="notes"><div class="nh">What the coaches wrote</div>${writers.map((by) => `<div class="w"><strong>${esc(by)}</strong><ul>${r.notes.filter((n) => n.by === by).map((n) => `<li>${n.stationId === NOTE_STATION ? '' : `<span class="st">${esc(stationName(t, n.stationId))}:</span> `}${esc(n.text)}${!opts.sessionId && noteNights > 1 && sessionName(t, n.sessionId) ? ` <span class="m">(${esc(sessionName(t, n.sessionId))})</span>` : ''}</li>`).join('')}</ul></div>`).join('')}</div>` : '<div class="notes"><div class="nh">What the coaches wrote</div><div class="m">No written notes.</div></div>';
+    const notes = writers.length ? `<div class="notes"><div class="nh">What the coaches wrote</div><div class="coaches">${writers.map((by) => `<div class="w"><strong>${esc(by)}</strong><ul>${r.notes.filter((n) => n.by === by).map((n) => `<li>${n.stationId === NOTE_STATION ? '' : `<span class="st">${esc(stationName(t, n.stationId))}:</span> `}${esc(n.text)}${!opts.sessionId && noteNights > 1 && sessionName(t, n.sessionId) ? ` <span class="m">(${esc(sessionName(t, n.sessionId))})</span>` : ''}</li>`).join('')}</ul></div>`).join('')}</div></div>` : '<div class="notes"><div class="nh">What the coaches wrote</div><div class="m">No written notes.</div></div>';
     const meta = [c.positions, c.team, c.note].filter(Boolean).join(' · ');
-    return `<section class="kid"><div class="kh"><div><h3>${kidName(c)}</h3>${meta ? `<div class="km">${esc(meta)}</div>` : ''}</div><div class="ko"><span>Overall</span><b>${fmt(r.overall)}</b></div></div>${wearing ? `<div class="kw">Wearing: ${esc(wearing)}</div>` : ''}<div class="kb"><div>${marks}${lean ? `<div class="line"><strong>Take him?</strong> ${lean}</div>` : ''}${decision}</div><div>${notes}</div></div></section>`;
+    return `<section class="kid"><div class="kh"><div><h3>${kidName(c)}</h3>${meta ? `<div class="km">${esc(meta)}</div>` : ''}</div><div class="ko"><span>Overall</span><b>${fmt(r.overall)}</b></div></div>${wearing ? `<div class="kw">Wearing: ${esc(wearing)}</div>` : ''}<div class="kb${scorers.length && scored.length <= 3 ? ' side' : ''}"><div class="kleft">${marks}${lean ? `<div class="line"><strong>Take him?</strong> ${lean}</div>` : ''}${decision}</div>${notes}</div></section>`;
   }).join('');
 
   const left = esc(leftRaw);
@@ -320,15 +333,15 @@ body{font:14px/1.4 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;colo
 .by{margin:12px 0 0;font-size:13px}.by b{color:${p}}
 h1{font-size:22px;margin:0 0 2px}h2{font-size:13px;letter-spacing:2px;text-transform:uppercase;color:${p};margin:24px 0 8px;padding-bottom:5px;border-bottom:3px solid ${a}}h3{font-size:17px;margin:0;color:#fff;font-weight:800}
 table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #d5dbe6;padding:7px 9px;text-align:left;vertical-align:top}
-table.sum th{background:${p};color:#fff;font-size:11.5px;letter-spacing:.3px;border-bottom:0}table.sum tbody tr:nth-child(even) td{background:${softer}}table.sum td.ov strong{color:${p};font-size:16px}
+table.sum th{background:${p};color:#fff;font-size:11.5px;letter-spacing:.3px;border-bottom:0}table.sum tbody tr:nth-child(even) td{background:${softer}}table.sum td.ov{white-space:nowrap}table.sum td.ov strong{color:${p};font-size:16px}
 .m{color:#5b6680;font-size:11px}.c{white-space:nowrap}table.sum tbody tr td.split,.split,tr.split td{background:#fff3d6}.warn{background:${softer};border-left:5px solid ${a};padding:9px 13px;border-radius:4px;font-size:12.5px;margin:12px 0 0}ul{margin:2px 0 0 18px;padding:0}
-.kid{border:1px solid #cdd6e3;border-radius:10px;margin:14px 0;break-inside:avoid;overflow:hidden}
+.kid{border:1px solid #cdd6e3;border-radius:10px;margin:14px 0;overflow:hidden}
 .kh{display:flex;justify-content:space-between;align-items:center;gap:12px;background:${p};color:#fff;padding:10px 14px;border-bottom:4px solid ${a}}.km{font-size:12px;color:#fff;opacity:.85;margin-top:1px}
 .ko{background:${a};color:${onAccent};border-radius:8px;padding:4px 12px;text-align:center;line-height:1.1}.ko span{display:block;font-size:9px;letter-spacing:1.4px;text-transform:uppercase;font-weight:700;opacity:.9}.ko b{font-size:20px}
 .kw{background:${soft};padding:6px 14px;font-size:12px;color:#2b3852}
-.kb{display:flex;gap:26px;flex-wrap:wrap;align-items:flex-start;padding:10px 14px 14px}.kb>div{flex:1 1 280px}
-table.k th{font-size:11px;color:${p};text-transform:uppercase;letter-spacing:.6px;border-bottom:2px solid ${a};padding:5px 12px 5px 0}table.k td{padding:5px 12px 5px 0}table.k tr.tot td{border-bottom:0;color:${p}}tr.split td:first-child{padding-left:6px}
-.line{margin-top:8px}.nh{font-size:11px;color:${p};font-weight:800;text-transform:uppercase;letter-spacing:.6px;border-bottom:2px solid ${a};padding:5px 0}.w{margin-top:8px;border-left:3px solid ${a};padding-left:10px}.w strong{color:${p}}.st{color:${accentText};font-weight:600}
+.kb{padding:10px 14px 14px}.kx{overflow-x:auto}.kb.side{display:flex;flex-wrap:wrap;gap:6px 24px;align-items:flex-start}.kb.side .kleft{flex:0 0 auto;max-width:100%}.kb.side table.k{width:auto}.kb.side table.k th,.kb.side table.k td{padding-left:12px;padding-right:12px}.kb.side .notes{flex:1 1 280px;min-width:0;margin-top:2px}
+table.k th{font-size:10.5px;color:${p};border-bottom:2px solid ${a};padding:5px 6px;text-align:center;vertical-align:bottom;line-height:1.15}table.k td{padding:5px 6px;text-align:center}table.k th:first-child,table.k td:first-child{text-align:left;padding-left:0;white-space:nowrap}table.k tr.tot td{border-bottom:0;color:${p}}table.k td.ca{color:#5b6680}
+.line{margin-top:8px}.notes{margin-top:12px}.nh{font-size:11px;color:${p};font-weight:800;text-transform:uppercase;letter-spacing:.6px}.coaches{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:10px;margin-top:6px;align-items:start}.w{background:${softer};border-radius:8px;padding:9px 12px}.w>strong{display:block;color:${p};border-bottom:1.5px solid ${a};padding-bottom:3px;margin-bottom:5px}.w ul{list-style:none;margin:0;padding:0}.w li{margin-bottom:5px;font-size:13px}.st{color:${accentText};font-weight:700}
 .foot{margin-top:20px;padding-top:10px;border-top:3px solid ${p};display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;color:#5b6680;font-size:11.5px}.foot b{color:${p}}
 @page{size:${sideways ? 'landscape' : 'portrait'};margin:8mm}@media print{h2{break-after:avoid}tr{break-inside:avoid}thead{display:table-header-group}}</style></head><body>
 <div class="top"></div><div class="page">
@@ -336,8 +349,7 @@ table.k th{font-size:11px;color:${p};text-transform:uppercase;letter-spacing:.6p
 <div class="band"><span>${esc(b?.tagline || b?.name || 'Tryout report')}</span><span class="pill">Coaches only</span></div>
 <p class="by">Scored by <b>${esc(opts.coaches.join(', ') || 'no one yet')}</b> · ${count}</p>
 <p class="warn"><strong>For coaches only.</strong> Do not share with families or players. <strong>${SCALE_RULE}</strong> Each number in the summary is the average of the coaches who scored it, so higher is better. A shaded box means two coaches were ${SPLIT_AT} or more apart: talk about that one. A dash means that coach did not score it. This is a copy from the time shown above; marks changed after that are only in the app.</p>
-${shown.length ? `<h2>Summary</h2><table class="sum"><thead>${head}</thead><tbody>${body}</tbody></table><h2>Kid by kid</h2>${kids}` : '<p>No marks yet.</p>'}
-${left ? `<p class="m" style="margin-top:14px">${left}</p>` : ''}
+${shown.length ? `<h2>Summary</h2><table class="sum"><thead>${head}</thead><tbody>${body}</tbody></table>${left ? `<p class="m" style="margin-top:8px">${left}</p>` : ''}<h2>Kid by kid</h2>${kids}` : `<p>No marks yet.</p>${left ? `<p class="m" style="margin-top:14px">${left}</p>` : ''}`}
 <div class="foot"><span>${b ? `<b>${esc(b.footer || b.name)}</b>` : ''}</span><span>For coaches only · ${esc(opts.asOf)}</span></div>
 </div></body></html>`;
 }
